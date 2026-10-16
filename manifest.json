@@ -1,0 +1,15 @@
+{
+  "id": "app.chilpa.mood",
+  "name": "Mood",
+  "version": "0.1.2",
+  "api_version": 1,
+  "kind": "analyzer",
+  "runtime": "process",
+  "description": "Experimental local mood and similarity analysis. No audio or analysis results leave the device. Models are downloaded only when enabled; their license allows noncommercial use.",
+  "icon": "icon.svg",
+  "capabilities": [
+    {"type": "network", "domains": ["essentia.upf.edu"]},
+    {"type": "storage"}
+  ],
+  "author": "Vicrodh"
+}

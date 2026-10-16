@@ -1,0 +1,161 @@
+"""Pinned model downloads and numerical inference."""
+import hashlib
+import math
+import os
+from pathlib import Path
+import sys
+import tempfile
+import threading
+from urllib.request import urlopen
+
+import numpy as np
+import onnxruntime as ort
+import samplerate
+
+
+ROOT = "https://essentia.upf.edu/models/"
+MODEL_VERSION = 1
+HEADS = {
+    "mood_happy": (0, "0ca322819ef137b4b87e9866bffe7370a630e6f1165184ec106326cef6f81e06"),
+    "mood_sad": (1, "1a50d11c23181bdfdeabc7d6032a2dad829dfc19c3776d2ee57ef1724cb08805"),
+    "mood_relaxed": (1, "8ba6515a1e5943a72b3b475e3a25fc7a2ff04142c3eaa6aa0716fca371efdfff"),
+    "mood_aggressive": (0, "de36550b5d1660791ad732ed6de6ebfdc3e65dcf50b928b2578ddf103dbfb400"),
+    "mood_party": (1, "c50ac2106ec2f209dd04ad48756582df0e3f3512235310d1a4a3fcc453745f04"),
+    "danceability": (0, "9ce9b8c44f1dd5df5ffc124e5d41d67acf254232c1b90c7e057e079ab7cead73"),
+}
+FILES = {
+    "discogs-effnet-bsdynamic-1.onnx": (
+        "feature-extractors/discogs-effnet/discogs-effnet-bsdynamic-1.onnx",
+        18027718,
+        "a280825b334797cf677939db8cd5762c0392aedd0ca6415dbc1cd083f045e43c",
+    ),
+}
+for _name, (_positive, _digest) in HEADS.items():
+    _file = f"{_name}-discogs-effnet-1.onnx"
+    FILES[_file] = (f"classification-heads/{_name}/{_file}", 514107 if _name == "mood_aggressive" else 514101 if _name in ("mood_relaxed", "danceability") else 514093 if _name == "mood_sad" else 514097, _digest)
+
+
+def _mel_basis():
+    root = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parents[2]))
+    return np.load(root / "assets" / "mel-basis-16k.npy", allow_pickle=False)
+
+
+def mel_patches(audio):
+    """Return the 128-frame patches used by Discogs EffNet at 16 kHz."""
+    if audio.ndim != 1 or len(audio) < 16000:
+        raise ValueError("Audio must be at least one second of mono PCM.")
+    signal = np.pad(audio, (256, 256))
+    frames = np.lib.stride_tricks.sliding_window_view(signal, 512)[::256]
+    window = np.hanning(512).astype(np.float32)
+    spectrum = np.abs(np.fft.rfft(frames * window, axis=1)).astype(np.float32)
+    bands = (spectrum * spectrum) @ _mel_basis().T
+    mel = np.log10(1 + 10000 * bands)
+    count = 1 + max(0, (len(mel) - 128) // 62)
+    if len(mel) < 128:
+        mel = np.pad(mel, ((0, 128 - len(mel)), (0, 0)), mode="constant")
+        count = 1
+    return np.stack([mel[i * 62:i * 62 + 128] for i in range(count)]).astype(np.float32)
+
+
+class DownloadCancelled(Exception):
+    pass
+
+
+class ModelStore:
+    def __init__(self, cache):
+        self.cache = Path(cache) / "models-v1"
+        self.lock = threading.RLock()
+        self.sessions = None
+
+    def ready(self):
+        if self.sessions is not None:
+            return True
+        return all(self._valid(self.cache / name, size, digest) for name, (_, size, digest) in FILES.items())
+
+    @staticmethod
+    def _valid(path, size, digest):
+        if not path.is_file() or path.stat().st_size != size:
+            return False
+        h = hashlib.sha256()
+        with path.open("rb") as source:
+            for chunk in iter(lambda: source.read(1024 * 1024), b""):
+                h.update(chunk)
+        return h.hexdigest() == digest
+
+    def ensure(self, progress=None, cancelled=None):
+        with self.lock:
+            self.cache.mkdir(parents=True, exist_ok=True)
+            for stale in self.cache.glob(".model-*"):
+                stale.unlink(missing_ok=True)
+            total = sum(size for _, size, _ in FILES.values())
+            complete = 0
+            for index, (name, (url, size, digest)) in enumerate(FILES.items(), 1):
+                if cancelled is not None and cancelled.is_set():
+                    raise DownloadCancelled()
+                target = self.cache / name
+                if self._valid(target, size, digest):
+                    complete += size
+                    if progress is not None:
+                        progress(name, index, complete, total)
+                    continue
+                fd, temporary = tempfile.mkstemp(prefix=".model-", dir=self.cache)
+                try:
+                    h = hashlib.sha256()
+                    length = 0
+                    with os.fdopen(fd, "wb") as output, urlopen(ROOT + url, timeout=30) as source:
+                        while chunk := source.read(1024 * 1024):
+                            if cancelled is not None and cancelled.is_set():
+                                raise DownloadCancelled()
+                            length += len(chunk)
+                            if length > size:
+                                raise ValueError("A model exceeded its pinned size.")
+                            h.update(chunk)
+                            output.write(chunk)
+                            if progress is not None:
+                                progress(name, index, complete + length, total)
+                    if cancelled is not None and cancelled.is_set():
+                        raise DownloadCancelled()
+                    if length != size or h.hexdigest() != digest:
+                        raise ValueError("A model failed its size or SHA-256 check.")
+                    os.replace(temporary, target)
+                    complete += size
+                finally:
+                    if os.path.exists(temporary):
+                        os.unlink(temporary)
+            return self.ready()
+
+    def delete(self):
+        with self.lock:
+            self.sessions = None
+            for name in FILES:
+                (self.cache / name).unlink(missing_ok=True)
+
+    def _sessions(self):
+        if self.sessions is None:
+            if not self.ready():
+                raise ValueError("Download the analysis models first.")
+            options = ort.SessionOptions()
+            options.intra_op_num_threads = 1
+            options.inter_op_num_threads = 1
+            self.sessions = {name: ort.InferenceSession(str(self.cache / name), options, providers=["CPUExecutionProvider"]) for name in FILES}
+        return self.sessions
+
+    def analyze(self, pcm_i16, sample_rate):
+        if sample_rate < 8000 or sample_rate > 384000 or len(pcm_i16) > sample_rate * 2 * 65:
+            raise ValueError("Audio format or duration is outside the analysis contract.")
+        audio = np.frombuffer(pcm_i16, dtype="<i2").astype(np.float32) / 32768.0
+        if sample_rate != 16000:
+            audio = samplerate.resample(audio, 16000 / sample_rate, converter_type="sinc_best")
+        with self.lock:
+            sessions = self._sessions()
+            patches = mel_patches(audio)
+            network = sessions["discogs-effnet-bsdynamic-1.onnx"]
+            embedding = network.run(["embeddings"], {"melspectrogram": patches})[0]
+            scores = {}
+            for name, (positive, _) in HEADS.items():
+                output = sessions[f"{name}-discogs-effnet-1.onnx"].run(None, {"embeddings": embedding})[0]
+                scores[name] = float(output[:, positive].mean())
+            vector = embedding.mean(axis=0).astype(np.float32)
+            if not all(math.isfinite(value) and 0 <= value <= 1 for value in scores.values()) or not np.isfinite(vector).all():
+                raise ValueError("A model returned non-finite or out-of-range features.")
+            return {"version": MODEL_VERSION, "scores": scores, "embedding": vector.tolist()}

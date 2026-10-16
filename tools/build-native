@@ -1,0 +1,59 @@
+#!/usr/bin/env python3
+"""Package one platform's native process without embedding model weights."""
+import hashlib
+import importlib.metadata
+import json
+import os
+from pathlib import Path
+import platform
+import shutil
+import subprocess
+import sys
+import zipfile
+
+root = Path(__file__).resolve().parents[1]
+if sys.platform.startswith("linux") and tuple(map(int, platform.libc_ver()[1].split("."))) > (2, 39):
+    raise SystemExit("I package Linux on glibc 2.39 or older; use tools/package-linux.Dockerfile.")
+subprocess.run([sys.executable, "-m", "PyInstaller", "--noconfirm", "--clean", "--onedir",
+                "--noupx", "--name", "plugin",
+                "--paths", str(root / "src"), "--add-data", str(root / "assets") + os.pathsep + "assets",
+                "--distpath", str(root / "build" / "package"),
+                "--workpath", str(root / "build" / "work"),
+                "--specpath", str(root / "build"), str(root / "src" / "main.py")], check=True, cwd=root)
+machine = platform.machine().lower()
+machine = {"amd64": "x86_64", "x64": "x86_64", "arm64": "aarch64"}.get(machine, machine)
+system = {"linux": "unknown-linux-gnu", "darwin": "apple-darwin", "win32": "pc-windows-msvc"}[sys.platform]
+version = json.loads((root / "manifest.json").read_text())["version"]
+target = root / "dist" / f"{version}-{machine}-{system}"
+if target.exists():
+    shutil.rmtree(target)
+shutil.copytree(root / "build" / "package" / "plugin", target)
+for name in ("manifest.json", "icon.svg", "README.md", "NOTICE", "LICENSE", "requirements.txt"):
+    shutil.copy2(root / name, target / name)
+shutil.copytree(root / "src", target / "source", ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+licenses = target / "licenses"
+licenses.mkdir()
+for distribution in importlib.metadata.distributions():
+    package_name = distribution.metadata.get("Name", "package").lower().replace("-", "_")
+    for entry in distribution.files or []:
+        name = Path(entry).name.lower()
+        if not any(word in name for word in ("license", "copying", "notice")):
+            continue
+        source = Path(distribution.locate_file(entry))
+        if source.is_file() and source.stat().st_size < 2 * 1024 * 1024:
+            destination = licenses / (package_name + "-" + Path(entry).name)
+            if not destination.exists():
+                shutil.copy2(source, destination)
+archive = target.parent / (target.name + ".zip")
+with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as zip_file:
+    for file in sorted(target.rglob("*")):
+        if file.is_file():
+            zip_file.write(file, file.relative_to(target))
+with zipfile.ZipFile(archive) as zip_file:
+    files = zip_file.infolist()
+    assert archive.stat().st_size <= 64 * 1024 * 1024, "Compressed package exceeds the host limit"
+    assert sum(file.file_size for file in files) <= 128 * 1024 * 1024, "Expanded package exceeds the host limit"
+    assert all(file.file_size <= 32 * 1024 * 1024 for file in files), "A file exceeds the host limit"
+    assert len(files) <= 4096, "Package has too many files"
+print(archive)
+print("SHA256", hashlib.sha256(archive.read_bytes()).hexdigest())

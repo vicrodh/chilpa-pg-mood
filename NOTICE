@@ -1,0 +1,8 @@
+This plugin downloads seven Music Technology Group (Universitat Pompeu Fabra)
+models from https://essentia.upf.edu/models/ on request. Those models are
+CC BY-NC-SA 4.0 and are not part of this package. See
+https://essentia.upf.edu/models.html and
+https://creativecommons.org/licenses/by-nc-sa/4.0/.
+
+The NumPy, ONNX Runtime and libsamplerate components in the process package retain
+their respective third-party licenses.
