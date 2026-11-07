@@ -9,10 +9,23 @@ import threading
 from .models import DownloadCancelled, FILES, ModelStore, MODEL_VERSION
 
 
+def folder(params, key, variable):
+    """A writable folder the host names: `key` in initialize, else the
+    environment's `variable`. A missing or relative folder is an error; no
+    default is substituted."""
+    named = params.get(key)
+    if named is None:
+        named = os.environ.get(variable)
+    if not isinstance(named, str) or not os.path.isabs(named):
+        raise ValueError(f"initialize did not name an absolute {key}, and {variable} is not set to one.")
+    return Path(named)
+
+
 class Service:
     def __init__(self):
-        self.data = Path(os.environ.get("CHILPA_PLUGIN_DATA_DIR", "/data"))
-        self.store = ModelStore(os.environ.get("CHILPA_PLUGIN_CACHE_DIR", "/cache"))
+        # Storage opens in the folders initialize names, never before.
+        self.data = None
+        self.store = None
         self.locale = "en"
         self.network_enabled = True
         self.lock = threading.RLock()
@@ -144,11 +157,15 @@ class Service:
         if method == "initialize":
             if params.get("protocol") != 1:
                 raise ValueError("Unsupported process protocol.")
+            data = folder(params, "data_dir", "CHILPA_PLUGIN_DATA_DIR")
+            cache = folder(params, "cache_dir", "CHILPA_PLUGIN_CACHE_DIR")
             self.locale = params.get("locale", "en")
             self.network_enabled = params.get("network", {}).get("enabled", True) is not False
-            self.data = Path(params.get("data_dir", self.data))
-            self.store = ModelStore(params.get("cache_dir", self.store.cache.parent))
+            self.data = data
+            self.store = ModelStore(cache)
             return {"protocol": 1, "capabilities": {"settings": True, "analyzer": 1}}
+        if self.store is None:
+            raise ValueError("Initialize the plugin first.")
         if method == "settings.open":
             return self.settings()
         if method == "settings.submit":

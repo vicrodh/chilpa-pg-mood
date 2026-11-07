@@ -2,7 +2,11 @@
 import base64
 import hashlib
 import io
+import json
+import os
 from pathlib import Path
+import subprocess
+import sys
 import tempfile
 import threading
 import unittest
@@ -12,6 +16,8 @@ import numpy as np
 
 from chilpa_mood import models
 from chilpa_mood.service import Service
+
+SOURCE = Path(__file__).resolve().parents[1] / "src"
 
 
 class DownloadTests(unittest.TestCase):
@@ -136,6 +142,71 @@ class ProcessTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.service.dispatch("analysis.append", {"stream": "wrong", "pcm_i16_le": "AAAA"})
             self.assertEqual(self.service.stream["token"], stream)
+
+
+class FolderTests(unittest.TestCase):
+    """The process writes only in the folders the host names and never guesses one."""
+
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+        self.root = Path(self.directory.name)
+        for name in ("work", "home"):
+            (self.root / name).mkdir()
+
+    def start(self, variables=None):
+        # Not the data folder: the working directory and the home are elsewhere.
+        environment = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": str(self.root / "home"),
+                       "PYTHONPATH": str(SOURCE), "PYTHONDONTWRITEBYTECODE": "1", **(variables or {})}
+        child = subprocess.Popen([sys.executable, str(SOURCE / "main.py")], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                 stderr=subprocess.PIPE, text=True, cwd=self.root / "work", env=environment)
+        self.addCleanup(child.stderr.close)
+        self.addCleanup(child.stdout.close)
+        return child
+
+    def call(self, child, identity, method, params):
+        child.stdin.write(json.dumps({"jsonrpc": "2.0", "id": identity, "method": method, "params": params}) + "\n")
+        child.stdin.flush()
+        line = child.stdout.readline()
+        self.assertTrue(line, f"{method} got no answer: {child.stderr.read() if child.poll() is not None else ''}")
+        return json.loads(line)
+
+    def finish(self, child):
+        child.stdin.close()
+        self.assertEqual(child.wait(timeout=30), 0)
+
+    def files(self):
+        return sorted(str(path.relative_to(self.root)) for path in self.root.rglob("*") if path.is_file())
+
+    def test_initialize_folders_hold_everything_written(self):
+        data, cache = self.root / "profile/plugin-data", self.root / "profile/plugin-cache"
+        child = self.start()
+        self.assertIn("result", self.call(child, 1, "initialize", {"protocol": 1, "data_dir": str(data),
+                                                                    "cache_dir": str(cache)}))
+        self.assertIn("result", self.call(child, 2, "settings.submit", {"revision": 1, "action": "disable"}))
+        self.finish(child)
+        self.assertEqual(json.loads((data / "settings.json").read_text()), {"enabled": False})
+        outside = [path for path in self.files() if not path.startswith(("profile/plugin-data/", "profile/plugin-cache/"))]
+        self.assertEqual(outside, [], "nothing is written outside the named folders")
+
+    def test_environment_names_the_folders_when_initialize_does_not(self):
+        data, cache = self.root / "variables/data", self.root / "variables/cache"
+        child = self.start({"CHILPA_PLUGIN_DATA_DIR": str(data), "CHILPA_PLUGIN_CACHE_DIR": str(cache)})
+        self.assertIn("result", self.call(child, 1, "initialize", {"protocol": 1}))
+        self.assertIn("result", self.call(child, 2, "settings.submit", {"revision": 1, "action": "disable"}))
+        self.finish(child)
+        self.assertTrue((data / "settings.json").is_file())
+
+    def test_initialize_without_absolute_folders_is_an_error(self):
+        for params in [{"protocol": 1}, {"protocol": 1, "data_dir": "plugin-data", "cache_dir": "plugin-cache"},
+                       {"protocol": 1, "data_dir": str(self.root / "data")}]:
+            child = self.start()
+            error = self.call(child, 1, "initialize", params)["error"]
+            self.assertRegex(error["message"], "data_dir|cache_dir")
+            refused = self.call(child, 2, "settings.submit", {"revision": 1, "action": "disable"})["error"]
+            self.assertEqual(refused["message"], "Initialize the plugin first.")
+            self.finish(child)
+        self.assertEqual(self.files(), [], "no default folder was created")
 
 
 class InferenceTests(unittest.TestCase):
