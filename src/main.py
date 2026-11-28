@@ -26,6 +26,11 @@ def respond(request):
 
 
 def main():
+    # The channel is UTF-8 on every system. Windows gives a piped stream the
+    # ANSI code page, and a reply in Spanish came out in cp1252, which the
+    # host cannot read as JSON and dropped: the call then timed out.
+    sys.stdin.reconfigure(encoding="utf-8", newline="\n")
+    sys.stdout.reconfigure(encoding="utf-8", newline="\n")
     with ThreadPoolExecutor(max_workers=2) as workers:
         for line in sys.stdin:
             if len(line) > 3 * 1024 * 1024:

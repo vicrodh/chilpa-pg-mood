@@ -3,6 +3,7 @@ import hashlib
 import math
 import os
 from pathlib import Path
+import ssl
 import sys
 import tempfile
 import threading
@@ -14,6 +15,18 @@ import samplerate
 
 
 ROOT = "https://essentia.upf.edu/models/"
+
+
+def _tls():
+    """The roots a download trusts. Windows keeps only the roots it has
+    needed so far and fetches the rest when its own verifier asks, which
+    Python's does not: the model server's root was not there and every
+    download failed. There the Mozilla roots go with the plugin, the same
+    list a Linux system's bundle carries; elsewhere the system's own."""
+    if sys.platform != "win32":
+        return None
+    import certifi
+    return ssl.create_default_context(cafile=certifi.where())
 MODEL_VERSION = 1
 HEADS = {
     "mood_happy": (0, "0ca322819ef137b4b87e9866bffe7370a630e6f1165184ec106326cef6f81e06"),
@@ -102,7 +115,7 @@ class ModelStore:
                 try:
                     h = hashlib.sha256()
                     length = 0
-                    with os.fdopen(fd, "wb") as output, urlopen(ROOT + url, timeout=30) as source:
+                    with os.fdopen(fd, "wb") as output, urlopen(ROOT + url, timeout=30, context=_tls()) as source:
                         while chunk := source.read(1024 * 1024):
                             if cancelled is not None and cancelled.is_set():
                                 raise DownloadCancelled()
