@@ -1,9 +1,11 @@
 numpy==2.3.3
-# Chilpa's plugin sandbox shows no /sys. On Linux arm64, onnxruntime 1.23.2
-# aborts at import when cpuinfo cannot read the CPU list there; 1.32.0 logs a
-# warning and goes on. Releases after 1.23 have no macOS x86_64 wheel, so the
-# newer one is taken only where it is needed.
+# Chilpa's plugin sandbox shows no /sys. On Linux arm64, onnxruntime up to
+# 1.25 aborts at import when cpuinfo cannot read the CPU list there; 1.26.0 is
+# the first that goes on. From 1.29 on it keeps a device ID in the home folder
+# and from 1.31 it carries Microsoft's telemetry client, so it stays below
+# both. Releases after 1.23 have no macOS x86_64 wheel, so the newer one is
+# taken only where it is needed.
 onnxruntime==1.23.2; sys_platform != "linux" or platform_machine != "aarch64"
-onnxruntime==1.32.0; sys_platform == "linux" and platform_machine == "aarch64"
+onnxruntime==1.26.0; sys_platform == "linux" and platform_machine == "aarch64"
 samplerate==0.2.4
 certifi==2025.11.12; sys_platform == "win32"
