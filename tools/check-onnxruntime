@@ -1,0 +1,68 @@
+#!/usr/bin/env python3
+"""Run a one-node model through a packaged onnxruntime module.
+
+The packager strips the module's local symbols on macOS. This loads that
+stripped file in place of the installed one, in a copy of the installed
+package, and checks that a session still runs.
+"""
+import importlib.util
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+
+
+def varint(number):
+    encoded = bytearray()
+    while True:
+        byte, number = number & 0x7F, number >> 7
+        encoded.append(byte | (0x80 if number else 0))
+        if not number:
+            return bytes(encoded)
+
+
+def field(number, value):
+    if isinstance(value, int):
+        return varint(number << 3) + varint(value)
+    value = value.encode() if isinstance(value, str) else value
+    return varint(number << 3 | 2) + varint(len(value)) + value
+
+
+def tensor(name):
+    shape = field(2, field(1, field(1, 3)))
+    return field(1, name) + field(2, field(1, field(1, 1) + shape))
+
+
+# ONNX ModelProto: IR 8, opset 13, a graph whose one node is Identity(x) -> y.
+graph = field(1, field(1, "x") + field(2, "y") + field(4, "Identity")) + field(2, "g") \
+    + field(11, tensor("x")) + field(12, tensor("y"))
+MODEL = field(1, 8) + field(7, graph) + field(8, field(1, "") + field(2, 13))
+
+PROBE = """
+import sys
+sys.path.insert(0, sys.argv[1])
+import numpy, onnxruntime
+session = onnxruntime.InferenceSession(bytes.fromhex(sys.argv[2]), providers=["CPUExecutionProvider"])
+values = numpy.array([1.5, -2.0, 3.25], dtype=numpy.float32)
+result, = session.run(None, {"x": values})
+assert onnxruntime.__file__.startswith(sys.argv[1]), onnxruntime.__file__
+assert (result == values).all(), result
+print("onnxruntime", onnxruntime.__version__, "ran a session with the packaged module")
+"""
+
+
+def main():
+    if len(sys.argv) != 2:
+        raise SystemExit("Usage: tools/check-onnxruntime PACKAGED_PYBIND_MODULE")
+    module = Path(sys.argv[1])
+    installed = Path(importlib.util.find_spec("onnxruntime").submodule_search_locations[0])
+    with tempfile.TemporaryDirectory(prefix="mood-onnxruntime-") as folder:
+        package = Path(folder) / "onnxruntime"
+        shutil.copytree(installed, package, ignore=shutil.ignore_patterns("__pycache__"))
+        shutil.copyfile(module, package / "capi" / module.name)
+        subprocess.run([sys.executable, "-I", "-c", PROBE, folder, MODEL.hex()], check=True)
+
+
+if __name__ == "__main__":
+    main()

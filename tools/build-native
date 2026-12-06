@@ -14,15 +14,21 @@ import zipfile
 root = Path(__file__).resolve().parents[1]
 if sys.platform.startswith("linux") and tuple(map(int, platform.libc_ver()[1].split("."))) > (2, 39):
     raise SystemExit("I package Linux on glibc 2.39 or older; use tools/package-linux.Dockerfile.")
-# On macOS the onnxruntime module carries debug symbols that put it over the
-# host's 32 MiB single-file limit; PyInstaller strips and re-signs it.
-strip = ["--strip"] if sys.platform == "darwin" else []
 subprocess.run([sys.executable, "-m", "PyInstaller", "--noconfirm", "--clean", "--onedir",
-                "--noupx", *strip, "--name", "plugin",
+                "--noupx", "--name", "plugin",
                 "--paths", str(root / "src"), "--add-data", str(root / "assets") + os.pathsep + "assets",
                 "--distpath", str(root / "build" / "package"),
                 "--workpath", str(root / "build" / "work"),
                 "--specpath", str(root / "build"), str(root / "src" / "main.py")], check=True, cwd=root)
+if sys.platform == "darwin":
+    # onnxruntime's module exceeds the host's 32 MiB single-file limit on
+    # macOS through its local symbols (37 MB on Intel, 24 MB without them).
+    # Python reaches an extension only through its exported PyInit_ symbol,
+    # which stays; a session is run through the stripped file before packaging.
+    for module in sorted((root / "build" / "package" / "plugin").rglob("onnxruntime_pybind11_state*.so")):
+        subprocess.run(["strip", "-x", str(module)], check=True)
+        subprocess.run(["codesign", "--force", "--sign", "-", str(module)], check=True)
+        subprocess.run([sys.executable, str(root / "tools" / "check-onnxruntime"), str(module)], check=True)
 machine = platform.machine().lower()
 machine = {"amd64": "x86_64", "x64": "x86_64", "arm64": "aarch64"}.get(machine, machine)
 system = {"linux": "unknown-linux-gnu", "darwin": "apple-darwin", "win32": "pc-windows-msvc"}[sys.platform]
