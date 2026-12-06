@@ -158,6 +158,9 @@ class FolderTests(unittest.TestCase):
         # Not the data folder: the working directory and the home are elsewhere.
         environment = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": str(self.root / "home"),
                        "PYTHONPATH": str(SOURCE), "PYTHONDONTWRITEBYTECODE": "1", **(variables or {})}
+        if os.name == "nt":
+            # Python cannot seed its random generator on Windows without SYSTEMROOT.
+            environment["SYSTEMROOT"] = os.environ["SYSTEMROOT"]
         child = subprocess.Popen([sys.executable, str(SOURCE / "main.py")], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                  stderr=subprocess.PIPE, text=True, cwd=self.root / "work", env=environment)
         self.addCleanup(child.stderr.close)
