@@ -179,7 +179,7 @@ class FolderTests(unittest.TestCase):
         self.assertEqual(child.wait(timeout=30), 0)
 
     def files(self):
-        return sorted(str(path.relative_to(self.root)) for path in self.root.rglob("*") if path.is_file())
+        return sorted(path.relative_to(self.root).as_posix() for path in self.root.rglob("*") if path.is_file())
 
     def test_initialize_folders_hold_everything_written(self):
         data, cache = self.root / "profile/plugin-data", self.root / "profile/plugin-cache"

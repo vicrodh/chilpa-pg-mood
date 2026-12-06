@@ -14,8 +14,11 @@ import zipfile
 root = Path(__file__).resolve().parents[1]
 if sys.platform.startswith("linux") and tuple(map(int, platform.libc_ver()[1].split("."))) > (2, 39):
     raise SystemExit("I package Linux on glibc 2.39 or older; use tools/package-linux.Dockerfile.")
+# On macOS the onnxruntime module carries debug symbols that put it over the
+# host's 32 MiB single-file limit; PyInstaller strips and re-signs it.
+strip = ["--strip"] if sys.platform == "darwin" else []
 subprocess.run([sys.executable, "-m", "PyInstaller", "--noconfirm", "--clean", "--onedir",
-                "--noupx", "--name", "plugin",
+                "--noupx", *strip, "--name", "plugin",
                 "--paths", str(root / "src"), "--add-data", str(root / "assets") + os.pathsep + "assets",
                 "--distpath", str(root / "build" / "package"),
                 "--workpath", str(root / "build" / "work"),
@@ -53,7 +56,8 @@ with zipfile.ZipFile(archive) as zip_file:
     files = zip_file.infolist()
     assert archive.stat().st_size <= 64 * 1024 * 1024, "Compressed package exceeds the host limit"
     assert sum(file.file_size for file in files) <= 128 * 1024 * 1024, "Expanded package exceeds the host limit"
-    assert all(file.file_size <= 32 * 1024 * 1024 for file in files), "A file exceeds the host limit"
+    oversized = [f"{file.filename} ({file.file_size} bytes)" for file in files if file.file_size > 32 * 1024 * 1024]
+    assert not oversized, f"Files exceed the host's single-file limit: {oversized}"
     assert len(files) <= 4096, "Package has too many files"
 print(archive)
 print("SHA256", hashlib.sha256(archive.read_bytes()).hexdigest())
