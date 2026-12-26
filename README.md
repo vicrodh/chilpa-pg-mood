@@ -18,7 +18,8 @@ In Chilpa, open Settings > Library > Analysis > Mood models > Manage to
 enable the plugin and follow the download. The settings show the current file,
 verified bytes and total progress. Cancel stops the transfer and keeps fully
 verified files so Retry downloads only what is missing. Disabling analysis
-removes its models. "Remove models" also clears the cache.
+stops it and keeps the models, so enabling it again needs no download. "Remove
+models" deletes them.
 
 Run "Generate Mood playlists" in the same settings group after the models are
 ready. The generated lists appear in the Mood folder under Playlists in the
@@ -32,11 +33,37 @@ They allow noncommercial use with attribution and share-alike terms. The
 plugin's own code is MIT. Essentia is used only to verify the audio frontend
 during development; the package contains neither Essentia nor its code.
 
-The process contract is JSON-RPC 2.0, protocol 1. `analysis.begin` accepts a
-sample rate, `analysis.append` receives base64 little-endian signed 16-bit
-mono PCM, and `analysis.finish` returns six scores and an embedding. Chilpa
-decodes the local file and sends PCM; the plugin never reads the music folder
-or uploads audio.
+## Contract
+
+JSON-RPC 2.0 over standard input and output, protocol 1. Chilpa decodes the
+local file and sends PCM; the plugin never reads the music folder or uploads
+audio.
+
+| Method | Takes | Answers |
+| --- | --- | --- |
+| `analysis.status` | | `enabled`, `ready`, `downloading`, `state`, `model`, `version`, `concurrency`; `progress` while downloading; `error` when a download did not finish |
+| `analysis.begin` | `sample_rate_hz`, 8000 to 384000 | `stream` |
+| `analysis.append` | `stream`, `pcm_i16_le`: base64 little-endian signed 16-bit mono | `received`, in bytes |
+| `analysis.finish` | `stream`, with 1 to 65 seconds received | `model`, `version`, six `scores`, `embedding` |
+| `analysis.abort` | `stream` | `aborted` |
+
+`state` is `disabled`, `missing`, `downloading` or `ready`. `model` and
+`version` say what a result belongs to: results of two of them are not
+comparable. `concurrency` is how many streams may be open at once, counting
+the ones in `analysis.finish`. A stream with no call for 60 seconds is
+dropped.
+
+An error may carry `error.data.reason`:
+
+| Reason | Meaning |
+| --- | --- |
+| `disabled`, `missing`, `downloading` | The analyzer cannot work now. Nothing is wrong with the track |
+| `busy` | `concurrency` streams are open already |
+| `audio` | This audio is outside the contract |
+| `unknown_stream` | The stream ended, was dropped or never existed |
+| `aborted` | `analysis.abort` ended it during `analysis.finish` |
+
+An error with no reason is a failure while analyzing that track.
 
 ## Build
 

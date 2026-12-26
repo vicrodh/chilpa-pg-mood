@@ -80,6 +80,10 @@ class DownloadCancelled(Exception):
     pass
 
 
+class Stopped(Exception):
+    """An analysis nobody waits for any more."""
+
+
 class Refused(ValueError):
     """An answer that is an error, with a `reason` the host can tell apart."""
 
@@ -98,9 +102,18 @@ def to_16k(audio, sample_rate):
     return soxr.resample(audio, sample_rate, 16000, quality="HQ")
 
 
+# Patches through the network at a time. A minute of audio is 59. All together,
+# one track peaked at 500 MB where it now takes 180, and four went past the
+# 2 GiB of address space Chilpa gives a plugin. The vectors are the same.
+BATCH = 16
+
+
 class ModelStore:
     def __init__(self, cache):
         self.cache = Path(cache) / "models-v1"
+        # One track at a time holds the copies resampling needs, which at a
+        # high rate are the most of it.
+        self.resampling = threading.Lock()
         self.lock = threading.RLock()
         self.sessions = None
         # Files whose digest was right, by what they looked like then.
@@ -183,34 +196,47 @@ class ModelStore:
                 (self.cache / name).unlink(missing_ok=True)
 
     def _sessions(self):
-        if self.sessions is None:
-            # Read whole once more before they are trusted with the audio.
-            self.verified.clear()
-            if not self.ready():
-                raise Refused("missing", "Download the analysis models first.")
-            options = ort.SessionOptions()
-            options.intra_op_num_threads = 1
-            options.inter_op_num_threads = 1
-            self.sessions = {name: ort.InferenceSession(str(self.cache / name), options, providers=["CPUExecutionProvider"]) for name in FILES}
-        return self.sessions
+        with self.lock:
+            if self.sessions is None:
+                # Read whole once more before they are trusted with the audio.
+                self.verified.clear()
+                if not self.ready():
+                    raise Refused("missing", "Download the analysis models first.")
+                options = ort.SessionOptions()
+                options.intra_op_num_threads = 1
+                options.inter_op_num_threads = 1
+                # The arena keeps the most every thread ever used.
+                options.enable_cpu_mem_arena = False
+                self.sessions = {name: ort.InferenceSession(str(self.cache / name), options, providers=["CPUExecutionProvider"]) for name in FILES}
+            return self.sessions
 
-    def analyze(self, pcm_i16, sample_rate):
+    def analyze(self, pcm_i16, sample_rate, stop=lambda: False):
+        """The answer for one track. Several may be analyzed at once, each on
+        its own thread. `stop` is asked along the way and ends it."""
         if sample_rate < 8000 or sample_rate > 384000 or len(pcm_i16) > sample_rate * 2 * 65:
             raise Refused("audio", "Audio format or duration is outside the analysis contract.")
         if len(pcm_i16) < sample_rate * 2:
             raise Refused("audio", "Audio must be at least one second of mono PCM.")
-        audio = np.frombuffer(pcm_i16, dtype="<i2").astype(np.float32) / 32768.0
-        audio = to_16k(audio, sample_rate)
-        with self.lock:
-            sessions = self._sessions()
-            patches = mel_patches(audio)
-            network = sessions["discogs-effnet-bsdynamic-1.onnx"]
-            embedding = network.run(["embeddings"], {"melspectrogram": patches})[0]
-            scores = {}
-            for name, (positive, _) in HEADS.items():
-                output = sessions[f"{name}-discogs-effnet-1.onnx"].run(None, {"embeddings": embedding})[0]
-                scores[name] = float(output[:, positive].mean())
-            vector = embedding.mean(axis=0).astype(np.float32)
-            if not all(math.isfinite(value) and 0 <= value <= 1 for value in scores.values()) or not np.isfinite(vector).all():
-                raise ValueError("A model returned non-finite or out-of-range features.")
-            return {"model": MODEL, "version": MODEL_VERSION, "scores": scores, "embedding": vector.tolist()}
+        with self.resampling:
+            audio = np.frombuffer(pcm_i16, dtype="<i2").astype(np.float32)
+            audio /= 32768.0
+            audio = to_16k(audio, sample_rate)
+        patches = mel_patches(audio)
+        if stop():
+            raise Stopped()
+        sessions = self._sessions()
+        network = sessions["discogs-effnet-bsdynamic-1.onnx"]
+        parts = []
+        for start in range(0, len(patches), BATCH):
+            if stop():
+                raise Stopped()
+            parts.append(network.run(["embeddings"], {"melspectrogram": patches[start:start + BATCH]})[0])
+        embedding = np.concatenate(parts)
+        scores = {}
+        for name, (positive, _) in HEADS.items():
+            output = sessions[f"{name}-discogs-effnet-1.onnx"].run(None, {"embeddings": embedding})[0]
+            scores[name] = float(output[:, positive].mean())
+        vector = embedding.mean(axis=0).astype(np.float32)
+        if not all(math.isfinite(value) and 0 <= value <= 1 for value in scores.values()) or not np.isfinite(vector).all():
+            raise ValueError("A model returned non-finite or out-of-range features.")
+        return {"model": MODEL, "version": MODEL_VERSION, "scores": scores, "embedding": vector.tolist()}

@@ -5,8 +5,15 @@ import os
 from pathlib import Path
 import secrets
 import threading
+import time
 
-from .models import DownloadCancelled, FILES, MODEL, MODEL_VERSION, ModelStore, Refused
+from .models import DownloadCancelled, FILES, MODEL, MODEL_VERSION, ModelStore, Refused, Stopped
+
+# Tracks taken at a time, the most Chilpa sends.
+CONCURRENCY = 4
+# Seconds a stream may wait for its next call. Chilpa gives up on one after 20
+# and sends the next at once, so nobody comes back to a stream this old.
+ABANDONED = 60
 
 
 def folder(params, key, variable):
@@ -41,6 +48,18 @@ class Download(threading.Thread):
         return self.is_alive() and not self.cancel.is_set()
 
 
+class Stream:
+    """The audio of one track, from begin until its answer."""
+
+    def __init__(self, rate):
+        self.rate = rate
+        self.audio = bytearray()
+        self.used = time.monotonic()
+        # Finish was asked: it takes no more audio and is not abandoned.
+        self.analyzing = False
+        self.stop = threading.Event()
+
+
 class Service:
     def __init__(self):
         # Storage opens in the folders initialize names, never before.
@@ -49,7 +68,8 @@ class Service:
         self.locale = "en"
         self.network_enabled = True
         self.lock = threading.RLock()
-        self.stream = None
+        self.streams = {}
+        self.sweep = None
         self.download = None
         self.download_error = ""
         self.revision = 1
@@ -92,7 +112,7 @@ class Service:
         with self.lock:
             standing = self._standing()
             result = {"enabled": standing != "disabled", "ready": standing == "ready", "downloading": standing == "downloading",
-                      "state": standing, "model": MODEL, "version": MODEL_VERSION}
+                      "state": standing, "model": MODEL, "version": MODEL_VERSION, "concurrency": CONCURRENCY}
             if standing == "downloading":
                 result["progress"] = dict(self.download.progress)
             if standing == "missing" and self.download_error:
@@ -189,10 +209,92 @@ class Service:
     def _disable(self):
         """The models stay: turning it on again needs no download."""
         self._save(False)
-        self.stream = None
+        for stream in self.streams.values():
+            stream.stop.set()
+        self.streams.clear()
         self.store.release()
         if self.download is not None:
             self.download.cancel.set()
+
+    def begin(self, params):
+        self._check_ready()
+        rate = params.get("sample_rate_hz")
+        if not isinstance(rate, int) or not 8000 <= rate <= 384000:
+            raise Refused("audio", "Invalid sample rate.")
+        with self.lock:
+            if len(self.streams) >= CONCURRENCY:
+                raise Refused("busy", f"{CONCURRENCY} tracks are already being analyzed.")
+            token = secrets.token_urlsafe(18)
+            self.streams[token] = Stream(rate)
+            self._watch()
+            return {"stream": token}
+
+    def append(self, params):
+        self._check_ready()
+        encoded = params.get("pcm_i16_le", "")
+        if not isinstance(encoded, str) or len(encoded) > 2 * 1024 * 1024:
+            raise Refused("audio", "Audio chunk is too large.")
+        try:
+            chunk = base64.b64decode(encoded, validate=True)
+        except ValueError as error:
+            raise Refused("audio", "The audio chunk is not base64.") from error
+        with self.lock:
+            stream = self._receiving(params)
+            if len(chunk) % 2 or len(stream.audio) + len(chunk) > stream.rate * 2 * 65:
+                del self.streams[params["stream"]]
+                raise Refused("audio", "Audio exceeds the analysis contract.")
+            stream.audio += chunk
+            stream.used = time.monotonic()
+            return {"received": len(stream.audio)}
+
+    def abort(self, params):
+        with self.lock:
+            stream = self.streams.pop(params.get("stream"), None)
+            if stream is not None:
+                stream.stop.set()
+        return {"aborted": True}
+
+    def finish(self, params):
+        self._check_ready()
+        with self.lock:
+            stream = self._receiving(params)
+            stream.analyzing = True
+            audio, stream.audio = stream.audio, None
+        try:
+            return self.store.analyze(audio, stream.rate, stream.stop.is_set)
+        except Stopped:
+            self._check_ready()
+            raise Refused("aborted", "The analysis was aborted.") from None
+        finally:
+            with self.lock:
+                # Its place is free before the answer goes out.
+                if self.streams.get(params["stream"]) is stream:
+                    del self.streams[params["stream"]]
+                if not self._state().get("enabled"):
+                    self.store.release()
+
+    def _receiving(self, params):
+        stream = self.streams.get(params.get("stream"))
+        if stream is None or stream.analyzing:
+            raise Refused("unknown_stream", "Unknown analysis stream.")
+        return stream
+
+    def _watch(self):
+        """Lets go of the streams nobody went on with, looking only while one
+        is open."""
+        if self.sweep is None and self.streams:
+            self.sweep = threading.Timer(ABANDONED / 2, self._sweep)
+            self.sweep.name = "mood-streams"
+            self.sweep.daemon = True
+            self.sweep.start()
+
+    def _sweep(self):
+        with self.lock:
+            old = time.monotonic() - ABANDONED
+            for token in [token for token, stream in self.streams.items() if not stream.analyzing and stream.used < old]:
+                del self.streams[token]
+            self.sweep = None
+            self._watch()
 
     def submit(self, params):
         with self.lock:
@@ -250,43 +352,11 @@ class Service:
                 raise ValueError(self._say("Turn off offline mode to download models.", "Desactiva el modo offline para descargar modelos."))
             return {"ready": self.store.ensure(), "model": MODEL, "version": MODEL_VERSION}
         if method == "analysis.begin":
-            self._check_ready()
-            rate = params.get("sample_rate_hz")
-            if not isinstance(rate, int) or not 8000 <= rate <= 384000:
-                raise Refused("audio", "Invalid sample rate.")
-            with self.lock:
-                if self.stream is not None:
-                    raise ValueError("An analysis is already receiving audio.")
-                token = secrets.token_urlsafe(18)
-                self.stream = {"token": token, "rate": rate, "parts": [], "bytes": 0}
-                return {"stream": token}
+            return self.begin(params)
         if method == "analysis.append":
-            self._check_ready()
-            with self.lock:
-                active = self.stream
-                if active is None or params.get("stream") != active["token"]:
-                    raise Refused("unknown_stream", "Unknown analysis stream.")
-                encoded = params.get("pcm_i16_le", "")
-                if not isinstance(encoded, str) or len(encoded) > 2 * 1024 * 1024:
-                    raise Refused("audio", "Audio chunk is too large.")
-                chunk = base64.b64decode(encoded, validate=True)
-                active["bytes"] += len(chunk)
-                if len(chunk) % 2 or active["bytes"] > active["rate"] * 2 * 65:
-                    self.stream = None
-                    raise Refused("audio", "Audio exceeds the analysis contract.")
-                active["parts"].append(chunk)
-                return {"received": active["bytes"]}
+            return self.append(params)
         if method == "analysis.abort":
-            with self.lock:
-                if self.stream is not None and params.get("stream") == self.stream["token"]:
-                    self.stream = None
-            return {"aborted": True}
+            return self.abort(params)
         if method == "analysis.finish":
-            self._check_ready()
-            with self.lock:
-                active = self.stream
-                if active is None or params.get("stream") != active["token"]:
-                    raise Refused("unknown_stream", "Unknown analysis stream.")
-                self.stream = None
-            return self.store.analyze(b"".join(active["parts"]), active["rate"])
+            return self.finish(params)
         raise ValueError("Unknown method.")

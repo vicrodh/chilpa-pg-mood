@@ -1,5 +1,6 @@
 """Contract and model validation without a user's library or network."""
 import base64
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import io
@@ -18,6 +19,7 @@ import numpy as np
 
 from chilpa_mood import models
 from chilpa_mood.models import Refused
+from chilpa_mood import service
 from chilpa_mood.service import Service
 import main
 
@@ -102,7 +104,7 @@ class ProcessTests(unittest.TestCase):
             stream = self.service.dispatch("analysis.begin", {"sample_rate_hz": 16000})["stream"]
             self.service.dispatch("analysis.append", {"stream": stream, "pcm_i16_le": base64.b64encode(b"\x00\x01").decode()})
             self.service.dispatch("analysis.finish", {"stream": stream})
-            analyze.assert_called_once_with(b"\x00\x01", 16000)
+            self.assertEqual(analyze.call_args.args[:2], (b"\x00\x01", 16000))
             with self.assertRaises(ValueError):
                 self.service.dispatch("analysis.finish", {"stream": stream})
 
@@ -173,7 +175,7 @@ class ProcessTests(unittest.TestCase):
             stream = self.service.dispatch("analysis.begin", {"sample_rate_hz": 16000})["stream"]
             with self.assertRaises(ValueError):
                 self.service.dispatch("analysis.append", {"stream": "wrong", "pcm_i16_le": "AAAA"})
-            self.assertEqual(self.service.stream["token"], stream)
+            self.service.dispatch("analysis.append", {"stream": stream, "pcm_i16_le": "AAA="})
 
 
 class NotReadyTests(unittest.TestCase):
@@ -221,6 +223,140 @@ class NotReadyTests(unittest.TestCase):
             self.assertEqual(refused["data"]["reason"], "audio")
             self.assertEqual(self.call("analysis.begin", {"sample_rate_hz": 1})["error"]["data"]["reason"], "audio")
             self.assertEqual(self.call("analysis.status")["result"]["state"], "ready")
+
+
+def tone(frequency, rate=16000, seconds=10):
+    return (np.sin(2 * np.pi * frequency * np.arange(rate * seconds) / rate) * 3000).astype("<i2").tobytes()
+
+
+class StreamTests(unittest.TestCase):
+    """Several tracks on their way at once, up to what status declares."""
+
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+        self.service = Service()
+        self.service.dispatch("initialize", {"protocol": 1, "data_dir": self.directory.name, "cache_dir": self.directory.name})
+        self.service._save(True)
+        ready = patch.object(self.service.store, "ready", return_value=True)
+        ready.start()
+        self.addCleanup(ready.stop)
+
+    def begin(self, rate=16000):
+        return self.service.dispatch("analysis.begin", {"sample_rate_hz": rate})["stream"]
+
+    def append(self, stream, audio):
+        return self.service.dispatch("analysis.append", {"stream": stream, "pcm_i16_le": base64.b64encode(audio).decode()})
+
+    def refused(self, method, params):
+        with self.assertRaises(Refused) as refused:
+            self.service.dispatch(method, params)
+        return refused.exception.reason
+
+    def test_it_takes_as_many_as_it_declares_and_no_more(self):
+        most = self.service.dispatch("analysis.status", {})["concurrency"]
+        self.assertGreaterEqual(most, 1)
+        streams = [self.begin() for _ in range(most)]
+        self.assertEqual(len(set(streams)), most)
+        self.assertEqual(self.refused("analysis.begin", {"sample_rate_hz": 16000}), "busy")
+        self.service.dispatch("analysis.abort", {"stream": streams[0]})
+        self.begin()
+
+    def test_audio_of_streams_sent_in_turns_is_not_mixed(self):
+        heard = {}
+        def analyze(audio, rate, stop=None):
+            heard[rate] = bytes(audio)
+            return {}
+        with patch.object(self.service.store, "analyze", side_effect=analyze):
+            streams = {rate: self.begin(rate) for rate in (16000, 44100, 48000, 96000)}
+            for part in range(3):
+                for rate, stream in streams.items():
+                    self.append(stream, bytes([part, rate % 251]))
+            for stream in reversed(streams.values()):
+                self.service.dispatch("analysis.finish", {"stream": stream})
+        self.assertEqual(heard, {rate: bytes([0, rate % 251, 1, rate % 251, 2, rate % 251]) for rate in streams})
+
+    def test_a_bad_stream_ends_alone(self):
+        good, long, odd = self.begin(8000), self.begin(8000), self.begin(8000)
+        self.append(good, b"\x01\x00")
+        with self.assertRaises(ValueError):
+            for _ in range(66):
+                self.append(long, bytes(16000))
+        with self.assertRaises(ValueError):
+            self.append(odd, b"\x01")
+        for stream in (long, odd):
+            self.assertEqual(self.refused("analysis.finish", {"stream": stream}), "unknown_stream")
+        self.assertEqual(self.append(good, b"\x01\x00"), {"received": 4})
+
+    def test_they_are_analyzed_side_by_side_and_a_failure_is_only_its_own(self):
+        most = self.service.dispatch("analysis.status", {})["concurrency"]
+        together = threading.Barrier(most)
+        def analyze(audio, rate, stop=None):
+            together.wait(5)
+            if audio[0] == 0:
+                raise MemoryError()
+            return {"track": audio[0]}
+        streams = [self.begin() for _ in range(most)]
+        for index, stream in enumerate(streams):
+            self.append(stream, bytes([index, 0]))
+        answers = [None] * most
+        def finish(index):
+            answers[index] = main.answer(self.service, {"jsonrpc": "2.0", "id": index, "method": "analysis.finish",
+                                                        "params": {"stream": streams[index]}})
+        with patch.object(self.service.store, "analyze", side_effect=analyze):
+            threads = [threading.Thread(target=finish, args=(index,)) for index in range(most)]
+            [thread.start() for thread in threads]
+            [thread.join(10) for thread in threads]
+        self.assertTrue(answers[0]["error"]["message"])
+        self.assertEqual([answer["result"]["track"] for answer in answers[1:]], list(range(1, most)))
+        self.begin()
+
+    def test_a_stream_nobody_goes_on_with_is_let_go_without_being_asked(self):
+        self.addCleanup(setattr, service, "ABANDONED", service.ABANDONED)
+        service.ABANDONED = 0.6
+        left, used = self.begin(), self.begin()
+        self.append(left, bytes(1000))
+        limit = time.monotonic() + 5
+        while left in self.service.streams:
+            self.append(used, bytes(2))
+            self.assertLess(time.monotonic(), limit)
+            time.sleep(0.02)
+        self.assertIn(used, self.service.streams)
+        self.assertEqual(self.refused("analysis.finish", {"stream": left}), "unknown_stream")
+        # Nothing wakes the process once no stream is open.
+        self.service.dispatch("analysis.abort", {"stream": used})
+        time.sleep(0.8)
+        self.assertIsNone(self.service.sweep)
+
+    def test_turning_it_off_stops_an_analysis_under_way(self):
+        self.stops(lambda _: self.service.dispatch("settings.submit", {"revision": 1, "action": "disable"}), "disabled")
+
+    def test_aborting_stops_an_analysis_under_way(self):
+        self.stops(lambda stream: self.service.dispatch("analysis.abort", {"stream": stream}), "aborted")
+
+    def stops(self, how, reason):
+        started, seen = threading.Event(), []
+        def analyze(audio, rate, stop=None):
+            started.set()
+            limit = time.monotonic() + 5
+            while not stop() and time.monotonic() < limit:
+                time.sleep(0.01)
+            raise models.Stopped()
+        stream = self.begin()
+        self.append(stream, bytes(2))
+        def finish():
+            seen.append(self.refused("analysis.finish", {"stream": stream}))
+        with patch.object(self.service.store, "analyze", side_effect=analyze):
+            thread = threading.Thread(target=finish)
+            thread.start()
+            self.assertTrue(started.wait(5))
+            how(stream)
+            thread.join(1)
+        self.assertEqual(seen, [reason])
+
+    def test_status_is_answered_while_every_stream_is_being_analyzed(self):
+        most = self.service.dispatch("analysis.status", {})["concurrency"]
+        self.assertGreater(main.WORKERS, most + 1)
 
 
 class ModelServer:
@@ -441,13 +577,24 @@ class InferenceTests(unittest.TestCase):
         np.testing.assert_allclose(patches[0, 0, :5],
             [2.9805121, 2.4589715, 2.5859725, 2.929358, 2.922936], atol=1e-5)
 
-    @unittest.skipUnless(__import__("os").environ.get("CHILPA_MOOD_MODEL_CACHE"), "pinned model cache not supplied")
+    @unittest.skipUnless(os.environ.get("CHILPA_MOOD_MODEL_CACHE"), "pinned model cache not supplied")
+    def test_tracks_heard_together_score_as_they_do_alone(self):
+        store = models.ModelStore("/unused")
+        store.cache = Path(os.environ["CHILPA_MOOD_MODEL_CACHE"])
+        tracks = [(tone(220 * (index + 1), rate, 60), rate) for index, rate in enumerate((16000, 44100, 48000, 96000))]
+        alone = [store.analyze(*track) for track in tracks]
+        with ThreadPoolExecutor(4) as pool:
+            together = list(pool.map(lambda track: store.analyze(*track), tracks * 2))
+        self.assertEqual(together, alone * 2)
+        with self.assertRaises(models.Stopped):
+            store.analyze(*tracks[0], stop=lambda: True)
+
+    @unittest.skipUnless(os.environ.get("CHILPA_MOOD_MODEL_CACHE"), "pinned model cache not supplied")
     def test_pinned_models_return_six_scores_and_a_vector(self):
         store = models.ModelStore("/unused")
-        store.cache = Path(__import__("os").environ["CHILPA_MOOD_MODEL_CACHE"])
+        store.cache = Path(os.environ["CHILPA_MOOD_MODEL_CACHE"])
         self.assertTrue(store.ready())
-        tone = (np.sin(2 * np.pi * 440 * np.arange(16000 * 10) / 16000) * 3000).astype("<i2")
-        result = store.analyze(tone.tobytes(), 16000)
+        result = store.analyze(tone(440), 16000)
         self.assertEqual((result["model"], result["version"]), ("app.chilpa.mood", 1))
         self.assertEqual(len(result["scores"]), 6)
         self.assertEqual(len(result["embedding"]), 1280)

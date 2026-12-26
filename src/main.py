@@ -1,12 +1,21 @@
 """JSON-RPC 2.0 line server for the Chilpa process runtime."""
 from concurrent.futures import ThreadPoolExecutor
 import json
+import os
 import sys
 import threading
 
-from chilpa_mood.models import Refused
-from chilpa_mood.service import Service
+# Each track has its thread, and a "quiet" pass is one core. The linear algebra
+# library would take every core of the computer for the smallest step, and
+# reserve 840 MB of address space for it. It reads this when NumPy loads it.
+os.environ["OPENBLAS_NUM_THREADS"] = "1"
 
+from chilpa_mood.models import Refused
+from chilpa_mood.service import CONCURRENCY, Service
+
+# Every track may be in its analysis and status, settings and an abort are
+# still answered.
+WORKERS = CONCURRENCY + 4
 
 service = Service()
 output_lock = threading.Lock()
@@ -20,7 +29,7 @@ def answer(service, request):
         result = service.dispatch(request["method"], request.get("params") or {})
         return {"jsonrpc": "2.0", "id": identity, "result": result}
     except Exception as error:
-        said = {"code": -32603, "message": str(error)}
+        said = {"code": -32603, "message": str(error) or type(error).__name__}
         if isinstance(error, Refused):
             said["data"] = {"reason": error.reason}
         return {"jsonrpc": "2.0", "id": identity, "error": said}
@@ -39,7 +48,7 @@ def main():
     # host cannot read as JSON and dropped: the call then timed out.
     sys.stdin.reconfigure(encoding="utf-8", newline="\n")
     sys.stdout.reconfigure(encoding="utf-8", newline="\n")
-    with ThreadPoolExecutor(max_workers=2) as workers:
+    with ThreadPoolExecutor(max_workers=WORKERS) as workers:
         for line in sys.stdin:
             if len(line) > 3 * 1024 * 1024:
                 continue
