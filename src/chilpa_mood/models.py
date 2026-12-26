@@ -27,6 +27,12 @@ def _tls():
         return None
     import certifi
     return ssl.create_default_context(cafile=certifi.where())
+
+
+# Results are kept under this name and version. Chilpa gave the plugin's id to
+# what was analyzed before answers named a model, so the name stays the id:
+# changing either has every library analyzed again.
+MODEL = "app.chilpa.mood"
 MODEL_VERSION = 1
 HEADS = {
     "mood_happy": (0, "0ca322819ef137b4b87e9866bffe7370a630e6f1165184ec106326cef6f81e06"),
@@ -180,4 +186,4 @@ class ModelStore:
             vector = embedding.mean(axis=0).astype(np.float32)
             if not all(math.isfinite(value) and 0 <= value <= 1 for value in scores.values()) or not np.isfinite(vector).all():
                 raise ValueError("A model returned non-finite or out-of-range features.")
-            return {"version": MODEL_VERSION, "scores": scores, "embedding": vector.tolist()}
+            return {"model": MODEL, "version": MODEL_VERSION, "scores": scores, "embedding": vector.tolist()}

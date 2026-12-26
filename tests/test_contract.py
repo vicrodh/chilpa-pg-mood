@@ -103,6 +103,14 @@ class ProcessTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.service.dispatch("analysis.finish", {"stream": stream})
 
+    def test_status_names_the_model_and_its_version(self):
+        # Chilpa gave this name to what was analyzed before answers carried
+        # one. Another name or version has a whole library analyzed again.
+        with patch.object(self.service.store, "ready", return_value=True):
+            status = self.service.dispatch("analysis.status", {})
+        self.assertEqual((status["model"], status["version"]), ("app.chilpa.mood", 1))
+        self.assertEqual((status["enabled"], status["ready"], status["downloading"]), (True, True, False))
+
     def test_disabled_plugin_does_not_accept_audio(self):
         self.service._save(False)
         with self.assertRaises(ValueError):
@@ -242,6 +250,7 @@ class InferenceTests(unittest.TestCase):
         self.assertTrue(store.ready())
         tone = (np.sin(2 * np.pi * 440 * np.arange(16000 * 10) / 16000) * 3000).astype("<i2")
         result = store.analyze(tone.tobytes(), 16000)
+        self.assertEqual((result["model"], result["version"]), ("app.chilpa.mood", 1))
         self.assertEqual(len(result["scores"]), 6)
         self.assertEqual(len(result["embedding"]), 1280)
         self.assertAlmostEqual(result["scores"]["mood_relaxed"], 0.94826, delta=0.001)

@@ -6,7 +6,7 @@ from pathlib import Path
 import secrets
 import threading
 
-from .models import DownloadCancelled, FILES, ModelStore, MODEL_VERSION
+from .models import DownloadCancelled, FILES, MODEL, MODEL_VERSION, ModelStore
 
 
 def folder(params, key, variable):
@@ -173,7 +173,7 @@ class Service:
         if method == "analysis.status":
             downloading = self.download is not None and self.download.is_alive()
             return {"enabled": bool(self._state().get("enabled")), "ready": False if downloading else self.store.ready(),
-                    "downloading": downloading, "version": MODEL_VERSION}
+                    "downloading": downloading, "model": MODEL, "version": MODEL_VERSION}
         if method == "analysis.ensure":
             if not self._state().get("enabled"):
                 raise ValueError("Mood analysis is disabled.")
@@ -181,7 +181,7 @@ class Service:
                 raise ValueError("Wait for the model download to finish before analyzing.")
             if not self.network_enabled and not self.store.ready():
                 raise ValueError(self._say("Turn off offline mode to download models.", "Desactiva el modo offline para descargar modelos."))
-            return {"ready": self.store.ensure(), "version": MODEL_VERSION}
+            return {"ready": self.store.ensure(), "model": MODEL, "version": MODEL_VERSION}
         if method == "analysis.begin":
             if not self._state().get("enabled") or not self.store.ready():
                 raise ValueError("Enable Mood and download its models first.")
