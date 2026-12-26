@@ -62,7 +62,7 @@ def _mel_basis():
 def mel_patches(audio):
     """Return the 128-frame patches used by Discogs EffNet at 16 kHz."""
     if audio.ndim != 1 or len(audio) < 16000:
-        raise ValueError("Audio must be at least one second of mono PCM.")
+        raise Refused("audio", "Audio must be at least one second of mono PCM.")
     signal = np.pad(audio, (256, 256))
     frames = np.lib.stride_tricks.sliding_window_view(signal, 512)[::256]
     window = np.hanning(512).astype(np.float32)
@@ -80,6 +80,14 @@ class DownloadCancelled(Exception):
     pass
 
 
+class Refused(ValueError):
+    """An answer that is an error, with a `reason` the host can tell apart."""
+
+    def __init__(self, reason, message):
+        super().__init__(message)
+        self.reason = reason
+
+
 def to_16k(audio, sample_rate):
     """The rate the models were trained on. soxr takes 0.03 s for a minute of
     audio where libsamplerate's best converter took 2.5 to 5; on 50 tracks of
@@ -95,21 +103,32 @@ class ModelStore:
         self.cache = Path(cache) / "models-v1"
         self.lock = threading.RLock()
         self.sessions = None
+        # Files whose digest was right, by what they looked like then.
+        self.verified = {}
 
     def ready(self):
         if self.sessions is not None:
             return True
         return all(self._valid(self.cache / name, size, digest) for name, (_, size, digest) in FILES.items())
 
-    @staticmethod
-    def _valid(path, size, digest):
-        if not path.is_file() or path.stat().st_size != size:
+    def _valid(self, path, size, digest):
+        try:
+            stat = path.stat()
+        except OSError:
             return False
+        if stat.st_size != size:
+            return False
+        seen = (digest, stat.st_ino, stat.st_mtime_ns)
+        if self.verified.get(path.name) == seen:
+            return True
         h = hashlib.sha256()
         with path.open("rb") as source:
             for chunk in iter(lambda: source.read(1024 * 1024), b""):
                 h.update(chunk)
-        return h.hexdigest() == digest
+        if h.hexdigest() != digest:
+            return False
+        self.verified[path.name] = seen
+        return True
 
     def ensure(self, progress=None, cancelled=None):
         with self.lock:
@@ -153,16 +172,22 @@ class ModelStore:
                         os.unlink(temporary)
             return self.ready()
 
+    def release(self):
+        """Gives the memory of the loaded models back; the files stay."""
+        self.sessions = None
+
     def delete(self):
         with self.lock:
-            self.sessions = None
+            self.release()
             for name in FILES:
                 (self.cache / name).unlink(missing_ok=True)
 
     def _sessions(self):
         if self.sessions is None:
+            # Read whole once more before they are trusted with the audio.
+            self.verified.clear()
             if not self.ready():
-                raise ValueError("Download the analysis models first.")
+                raise Refused("missing", "Download the analysis models first.")
             options = ort.SessionOptions()
             options.intra_op_num_threads = 1
             options.inter_op_num_threads = 1
@@ -171,7 +196,9 @@ class ModelStore:
 
     def analyze(self, pcm_i16, sample_rate):
         if sample_rate < 8000 or sample_rate > 384000 or len(pcm_i16) > sample_rate * 2 * 65:
-            raise ValueError("Audio format or duration is outside the analysis contract.")
+            raise Refused("audio", "Audio format or duration is outside the analysis contract.")
+        if len(pcm_i16) < sample_rate * 2:
+            raise Refused("audio", "Audio must be at least one second of mono PCM.")
         audio = np.frombuffer(pcm_i16, dtype="<i2").astype(np.float32) / 32768.0
         audio = to_16k(audio, sample_rate)
         with self.lock:

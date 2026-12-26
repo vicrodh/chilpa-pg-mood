@@ -1,6 +1,7 @@
 """Contract and model validation without a user's library or network."""
 import base64
 import hashlib
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import io
 import json
 import os
@@ -16,7 +17,9 @@ from unittest.mock import patch
 import numpy as np
 
 from chilpa_mood import models
+from chilpa_mood.models import Refused
 from chilpa_mood.service import Service
+import main
 
 SOURCE = Path(__file__).resolve().parents[1] / "src"
 
@@ -116,13 +119,33 @@ class ProcessTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.service.dispatch("analysis.begin", {"sample_rate_hz": 16000})
 
-    def test_disabling_removes_cached_models(self):
+    def test_disabling_keeps_the_models_and_removing_them_is_apart(self):
         self.service.store.cache.mkdir()
         model = self.service.store.cache / next(iter(models.FILES))
         model.write_bytes(b"placeholder")
+        self.service.store.sessions = {"loaded": object()}
         self.service.dispatch("settings.submit", {"revision": 1, "action": "disable"})
-        self.assertFalse(model.exists())
+        self.assertIsNone(self.service.store.sessions)
+        self.assertTrue(model.exists())
         self.assertFalse(self.service.dispatch("analysis.status", {})["enabled"])
+        self.service.dispatch("settings.submit", {"revision": 2, "action": "delete"})
+        self.assertFalse(model.exists())
+
+    def test_enabling_with_the_models_on_disk_needs_no_network(self):
+        self.service.dispatch("initialize", {"protocol": 1, "data_dir": self.directory.name,
+                                             "cache_dir": self.directory.name, "network": {"enabled": False}})
+        self.service.dispatch("settings.submit", {"revision": 1, "action": "disable"})
+        with patch.object(self.service.store, "ready", return_value=True), patch(
+            "chilpa_mood.models.urlopen", side_effect=AssertionError("network used")):
+            self.service.dispatch("settings.submit", {"revision": 2, "action": "enable"})
+            self.assertEqual(self.service.dispatch("analysis.status", {})["state"], "ready")
+
+    def test_enabling_offline_without_models_stays_on_and_says_why(self):
+        self.service.network_enabled = False
+        self.service.dispatch("settings.submit", {"revision": 1, "action": "enable"})
+        status = self.service.dispatch("analysis.status", {})
+        self.assertEqual((status["enabled"], status["state"]), (True, "missing"))
+        self.assertIn("offline mode", status["error"])
 
     def test_download_reports_progress_and_can_be_cancelled(self):
         started = threading.Event()
@@ -151,6 +174,181 @@ class ProcessTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.service.dispatch("analysis.append", {"stream": "wrong", "pcm_i16_le": "AAAA"})
             self.assertEqual(self.service.stream["token"], stream)
+
+
+class NotReadyTests(unittest.TestCase):
+    """What keeps the analyzer from working is told apart from a bad track."""
+
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+        self.service = Service()
+        self.call("initialize", {"protocol": 1, "data_dir": self.directory.name, "cache_dir": self.directory.name})
+
+    def call(self, method, params=None):
+        """The answer as the host reads it."""
+        return main.answer(self.service, {"jsonrpc": "2.0", "id": 1, "method": method, "params": params or {}})
+
+    def reasons(self, stream="any"):
+        asked = [("analysis.begin", {"sample_rate_hz": 16000}), ("analysis.append", {"stream": stream, "pcm_i16_le": "AAAA"}),
+                 ("analysis.finish", {"stream": stream})]
+        return {self.call(method, params)["error"]["data"]["reason"] for method, params in asked}
+
+    def test_disabled_and_missing_models_each_say_so_everywhere(self):
+        status = self.call("analysis.status")["result"]
+        self.assertEqual((status["state"], status["enabled"], status["ready"]), ("disabled", False, False))
+        self.assertEqual(self.reasons(), {"disabled"})
+        self.service._save(True)
+        status = self.call("analysis.status")["result"]
+        self.assertEqual((status["state"], status["enabled"], status["ready"]), ("missing", True, False))
+        self.assertEqual(self.reasons(), {"missing"})
+
+    def test_turning_it_off_ends_the_streams_as_disabled_not_as_a_bad_track(self):
+        self.service._save(True)
+        with patch.object(self.service.store, "ready", return_value=True):
+            stream = self.call("analysis.begin", {"sample_rate_hz": 16000})["result"]["stream"]
+            self.call("settings.submit", {"revision": 1, "action": "disable"})
+            self.assertEqual(self.reasons(stream), {"disabled"})
+            self.assertEqual(self.call("analysis.status")["result"]["state"], "disabled")
+            self.call("settings.submit", {"revision": 2, "action": "enable"})
+            self.assertEqual(self.call("analysis.finish", {"stream": stream})["error"]["data"]["reason"], "unknown_stream")
+
+    def test_a_bad_track_has_its_own_reason_and_leaves_the_analyzer_ready(self):
+        self.service._save(True)
+        with patch.object(self.service.store, "ready", return_value=True):
+            stream = self.call("analysis.begin", {"sample_rate_hz": 16000})["result"]["stream"]
+            refused = self.call("analysis.finish", {"stream": stream})["error"]
+            self.assertEqual(refused["data"]["reason"], "audio")
+            self.assertEqual(self.call("analysis.begin", {"sample_rate_hz": 1})["error"]["data"]["reason"], "audio")
+            self.assertEqual(self.call("analysis.status")["result"]["state"], "ready")
+
+
+class ModelServer:
+    """Serves small files in place of the models, and can cut one short."""
+
+    def __init__(self, test, names):
+        self.bodies = {name: name.encode() * 5000 for name in names}
+        self.asked, self.cut, self.wrong, self.hold = [], set(), set(), None
+        server = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                name = self.path.rsplit("/", 1)[-1]
+                server.asked.append(name)
+                body = server.bodies[name]
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                if name in server.wrong:
+                    body = b"x" * len(body)
+                if name in server.cut or server.hold is not None:
+                    self.wfile.write(body[:len(body) // 2])
+                    self.wfile.flush()
+                    if server.hold is not None:
+                        server.hold.wait(10)
+                    return
+                self.wfile.write(body)
+
+            def log_message(self, *_):
+                pass
+
+        http = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=http.serve_forever, daemon=True).start()
+        test.addCleanup(http.server_close)
+        test.addCleanup(http.shutdown)
+        files = {name: (name, len(body), hashlib.sha256(body).hexdigest()) for name, body in self.bodies.items()}
+        for patched in (patch.dict(models.FILES, files, clear=True),
+                        patch("chilpa_mood.models.ROOT", f"http://127.0.0.1:{http.server_port}/")):
+            patched.start()
+            test.addCleanup(patched.stop)
+
+
+class EnableTests(unittest.TestCase):
+    """Enabling downloads the models, over HTTP from a local server."""
+
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+        self.server = ModelServer(self, ["first.onnx", "second.onnx"])
+        self.service = self.start()
+
+    def start(self):
+        service = Service()
+        service.dispatch("initialize", {"protocol": 1, "data_dir": self.directory.name, "cache_dir": self.directory.name})
+        return service
+
+    def submit(self, action):
+        self.service.dispatch("settings.submit", {"revision": self.service.revision, "action": action})
+
+    def status(self):
+        return self.service.dispatch("analysis.status", {})
+
+    def until(self, wanted):
+        limit = time.monotonic() + 10
+        while not wanted(self.status()):
+            self.assertLess(time.monotonic(), limit, self.status())
+            time.sleep(0.01)
+        return self.status()
+
+    def test_enabling_downloads_and_disabling_keeps_what_came(self):
+        self.submit("enable")
+        self.assertEqual(self.until(lambda status: status["ready"])["state"], "ready")
+        self.submit("disable")
+        self.submit("enable")
+        self.assertEqual(self.until(lambda status: status["ready"])["state"], "ready")
+        self.assertEqual(self.server.asked, ["first.onnx", "second.onnx"])
+
+    def test_status_shows_the_download_going_on(self):
+        self.server.hold = threading.Event()
+        self.addCleanup(self.server.hold.set)
+        self.submit("enable")
+        status = self.status()
+        self.assertEqual((status["state"], status["enabled"], status["ready"], status["downloading"]),
+                         ("downloading", True, False, True))
+        progress = status["progress"]
+        self.assertEqual(progress["total"], sum(map(len, self.server.bodies.values())))
+        with self.assertRaises(Refused) as refused:
+            self.service.dispatch("analysis.begin", {"sample_rate_hz": 16000})
+        self.assertEqual(refused.exception.reason, "downloading")
+
+    def test_a_cut_or_altered_download_is_never_ready_and_enabling_again_goes_on(self):
+        for broken in (self.server.cut, self.server.wrong):
+            with self.subTest("cut" if broken is self.server.cut else "wrong"):
+                self.server.asked.clear()
+                broken.add("second.onnx")
+                self.submit("enable")
+                status = self.until(lambda status: not status["downloading"])
+                self.assertEqual((status["state"], status["ready"]), ("missing", False))
+                self.assertTrue(status["error"])
+                self.assertEqual([path.name for path in self.service.store.cache.iterdir()], ["first.onnx"])
+                # Chilpa closed and opened again in between.
+                self.service = self.start()
+                self.assertEqual(self.status()["state"], "missing")
+                broken.clear()
+                self.submit("enable")
+                status = self.until(lambda status: status["ready"])
+                self.assertNotIn("error", status)
+                self.assertEqual(self.server.asked, ["first.onnx", "second.onnx", "second.onnx"])
+                self.submit("delete")
+
+    def test_a_file_that_goes_bad_on_disk_is_not_ready(self):
+        self.submit("enable")
+        self.until(lambda status: status["ready"])
+        path = self.service.store.cache / "second.onnx"
+        path.write_bytes(b"x" * path.stat().st_size)
+        self.assertEqual(self.status()["state"], "missing")
+
+    def test_enabling_again_while_the_last_download_is_stopping_starts_another(self):
+        self.server.hold = threading.Event()
+        self.submit("enable")
+        self.until(lambda _: self.server.asked)
+        self.submit("disable")
+        self.assertEqual((self.status()["state"], self.status()["downloading"]), ("disabled", False))
+        self.submit("enable")
+        self.assertEqual(self.status()["state"], "downloading")
+        hold, self.server.hold = self.server.hold, None
+        hold.set()
+        self.assertNotIn("error", self.until(lambda status: status["ready"]))
 
 
 class FolderTests(unittest.TestCase):

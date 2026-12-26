@@ -6,7 +6,7 @@ from pathlib import Path
 import secrets
 import threading
 
-from .models import DownloadCancelled, FILES, MODEL, MODEL_VERSION, ModelStore
+from .models import DownloadCancelled, FILES, MODEL, MODEL_VERSION, ModelStore, Refused
 
 
 def folder(params, key, variable):
@@ -21,6 +21,26 @@ def folder(params, key, variable):
     return Path(named)
 
 
+class Download(threading.Thread):
+    """One download of the models: how far it is and the way to stop it."""
+
+    def __init__(self, work):
+        super().__init__(name="mood-model-download", daemon=True)
+        self.work = work
+        self.cancel = threading.Event()
+        self.progress = {"file": "", "index": 0, "done": 0, "total": sum(item[1] for item in FILES.values())}
+
+    def run(self):
+        self.work(self)
+
+    def advance(self, name, index, done, total):
+        self.progress = {"file": name, "index": index, "done": done, "total": total}
+
+    def going(self):
+        """Not one that was told to stop and is still on its way out."""
+        return self.is_alive() and not self.cancel.is_set()
+
+
 class Service:
     def __init__(self):
         # Storage opens in the folders initialize names, never before.
@@ -32,8 +52,6 @@ class Service:
         self.stream = None
         self.download = None
         self.download_error = ""
-        self.download_cancel = threading.Event()
-        self.download_progress = {"file": "", "index": 0, "done": 0, "total": sum(item[1] for item in FILES.values())}
         self.revision = 1
 
     def _state(self):
@@ -49,35 +67,71 @@ class Service:
         temporary.write_text(json.dumps({"enabled": enabled}))
         os.replace(temporary, target)
 
+    def _downloading(self):
+        return self.download is not None and self.download.going()
+
+    def _standing(self):
+        """Whether it can work, and if not, which of the three is in the way."""
+        if not self._state().get("enabled"):
+            return "disabled"
+        if self._downloading():
+            return "downloading"
+        return "ready" if self.store.ready() else "missing"
+
+    def _check_ready(self):
+        """A caller told one of these has nothing to hold against its track."""
+        standing = self._standing()
+        if standing == "disabled":
+            raise Refused(standing, self._say("Mood analysis is off.", "El análisis Mood está apagado."))
+        if standing == "downloading":
+            raise Refused(standing, self._say("The Mood models are still downloading.", "Los modelos Mood se están descargando."))
+        if standing == "missing":
+            raise Refused(standing, self._say("The Mood models are not downloaded.", "Faltan los modelos Mood."))
+
+    def status(self):
+        with self.lock:
+            standing = self._standing()
+            result = {"enabled": standing != "disabled", "ready": standing == "ready", "downloading": standing == "downloading",
+                      "state": standing, "model": MODEL, "version": MODEL_VERSION}
+            if standing == "downloading":
+                result["progress"] = dict(self.download.progress)
+            if standing == "missing" and self.download_error:
+                result["error"] = self.download_error
+            return result
+
     def _say(self, english, spanish):
         return spanish if self.locale.startswith("es") else english
 
     def settings(self):
         with self.lock:
             enabled = bool(self._state().get("enabled"))
-            downloading = self.download is not None and self.download.is_alive()
+            downloading = self._downloading()
             ready = False if downloading else self.store.ready()
             if downloading:
-                progress = self.download_progress
+                progress = self.download.progress
                 status = self._say(
                     f"Model {progress['index']} of {len(FILES)} · {progress['done'] / 1048576:.1f} of {progress['total'] / 1048576:.1f} MiB · {progress['file']}",
                     f"Modelo {progress['index']} de {len(FILES)} · {progress['done'] / 1048576:.1f} de {progress['total'] / 1048576:.1f} MiB · {progress['file']}",
                 )
-            elif self.download_error:
-                status = self.download_error
             elif enabled and ready:
-                status = self._say("Ready. Analyze will update Mood playlists.", "Listo. Analyze actualizará las listas Mood.")
+                status = self._say("Ready to analyze your library.", "Listo para analizar tu biblioteca.")
+            elif enabled and self.download_error:
+                status = self.download_error
             elif enabled:
                 status = self._say("Models are missing. Download them again.", "Faltan modelos. Descárgalos de nuevo.")
+            elif ready:
+                status = self._say("Off. The models stay on this device.", "Apagado. Los modelos se quedan en este equipo.")
             else:
                 status = self._say("Off. No models are downloaded until you enable it.", "Apagado. Los modelos no se descargan hasta que lo actives.")
             actions = []
             if downloading:
                 actions.append({"key": "cancel", "label": self._say("Cancel download", "Cancelar descarga"), "fields": []})
                 if enabled:
-                    actions.append({"key": "disable", "label": self._say("Disable and remove models", "Desactivar y borrar modelos"), "fields": []})
+                    actions.append({"key": "disable", "label": self._say("Disable", "Desactivar"), "fields": []})
             else:
-                actions.append({"key": "disable" if enabled else "enable", "label": self._say("Disable" if enabled else "Enable and download", "Desactivar" if enabled else "Activar y descargar"), "fields": []})
+                actions.append({"key": "disable" if enabled else "enable", "label": self._say(
+                    "Disable" if enabled else "Enable" if ready else "Enable and download",
+                    "Desactivar" if enabled else "Activar" if ready else "Activar y descargar"), "fields": []})
                 if enabled and not ready:
                     actions.append({"key": "download", "label": self._say("Download again", "Descargar de nuevo"), "fields": []})
                 if ready:
@@ -95,32 +149,50 @@ class Service:
                     )]}
             if downloading:
                 result["status"] = {"phase": "running", "label": self._say("Downloading models", "Descargando modelos")}
-                result["progress"] = dict(self.download_progress)
+                result["progress"] = dict(self.download.progress)
             return result
 
-    def _download(self):
+    def _fetch(self, download):
+        problem = ""
         try:
-            def advance(name, index, done, total):
-                self.download_progress = {"file": name, "index": index, "done": done, "total": total}
-            self.store.ensure(progress=advance, cancelled=self.download_cancel)
-            self.download_error = ""
+            self.store.ensure(progress=download.advance, cancelled=download.cancel)
         except DownloadCancelled:
-            self.download_error = self._say("Download cancelled. Verified files are kept for retry.", "Descarga cancelada. Se conservan los archivos verificados para reintentar.")
+            problem = self._say("Download cancelled. Verified files are kept for retry.", "Descarga cancelada. Se conservan los archivos verificados para reintentar.")
         except Exception as error:
-            self.download_error = str(error)
-        finally:
-            if not self._state().get("enabled"):
-                self.store.delete()
+            problem = str(error) or type(error).__name__
+        with self.lock:
+            # Another may have taken its place while this one was stopping.
+            if self.download is download:
+                self.download_error = problem
 
     def start_download(self):
+        """Gets what is missing; files already verified are not asked again."""
+        if self._downloading():
+            return
         if not self.network_enabled:
             raise ValueError(self._say("Turn off offline mode to download models.", "Desactiva el modo offline para descargar modelos."))
-        if self.download is None or not self.download.is_alive():
-            self.download_error = ""
-            self.download_cancel.clear()
-            self.download_progress = {"file": "", "index": 0, "done": 0, "total": sum(item[1] for item in FILES.values())}
-            self.download = threading.Thread(target=self._download, name="mood-model-download", daemon=True)
-            self.download.start()
+        self.download_error = ""
+        self.download = Download(self._fetch)
+        self.download.start()
+
+    def _enable(self):
+        """Stays on when the models cannot be had now, and says why."""
+        self._save(True)
+        self.download_error = ""
+        if self.store.ready():
+            return
+        try:
+            self.start_download()
+        except ValueError as error:
+            self.download_error = str(error)
+
+    def _disable(self):
+        """The models stay: turning it on again needs no download."""
+        self._save(False)
+        self.stream = None
+        self.store.release()
+        if self.download is not None:
+            self.download.cancel.set()
 
     def submit(self, params):
         with self.lock:
@@ -128,17 +200,14 @@ class Service:
                 return self.settings()
             action = params.get("action", params.get("key", ""))
             if action == "enable":
-                self._save(True)
-                self.start_download()
+                self._enable()
             elif action == "disable":
-                self._save(False)
-                self.download_cancel.set()
-                if self.download is None or not self.download.is_alive():
-                    self.store.delete()
+                self._disable()
             elif action == "cancel":
-                if self.download is None or not self.download.is_alive():
+                if not self._downloading():
                     raise ValueError("No download is running.")
-                self.download_cancel.set()
+                self.download.cancel.set()
+                self.download_error = self._say("Download cancelled. Verified files are kept for retry.", "Descarga cancelada. Se conservan los archivos verificados para reintentar.")
             elif action == "download":
                 if not self._state().get("enabled"):
                     raise ValueError("Enable analysis before downloading models.")
@@ -146,7 +215,7 @@ class Service:
             elif action == "delete":
                 if self.download is not None and self.download.is_alive():
                     raise ValueError("Wait for the download to finish.")
-                self._save(False)
+                self._disable()
                 self.store.delete()
             else:
                 raise ValueError("Unknown settings action.")
@@ -171,23 +240,20 @@ class Service:
         if method == "settings.submit":
             return self.submit(params)
         if method == "analysis.status":
-            downloading = self.download is not None and self.download.is_alive()
-            return {"enabled": bool(self._state().get("enabled")), "ready": False if downloading else self.store.ready(),
-                    "downloading": downloading, "model": MODEL, "version": MODEL_VERSION}
+            return self.status()
         if method == "analysis.ensure":
             if not self._state().get("enabled"):
-                raise ValueError("Mood analysis is disabled.")
-            if self.download is not None and self.download.is_alive():
-                raise ValueError("Wait for the model download to finish before analyzing.")
+                raise Refused("disabled", "Mood analysis is disabled.")
+            if self._downloading():
+                raise Refused("downloading", "Wait for the model download to finish before analyzing.")
             if not self.network_enabled and not self.store.ready():
                 raise ValueError(self._say("Turn off offline mode to download models.", "Desactiva el modo offline para descargar modelos."))
             return {"ready": self.store.ensure(), "model": MODEL, "version": MODEL_VERSION}
         if method == "analysis.begin":
-            if not self._state().get("enabled") or not self.store.ready():
-                raise ValueError("Enable Mood and download its models first.")
+            self._check_ready()
             rate = params.get("sample_rate_hz")
             if not isinstance(rate, int) or not 8000 <= rate <= 384000:
-                raise ValueError("Invalid sample rate.")
+                raise Refused("audio", "Invalid sample rate.")
             with self.lock:
                 if self.stream is not None:
                     raise ValueError("An analysis is already receiving audio.")
@@ -195,18 +261,19 @@ class Service:
                 self.stream = {"token": token, "rate": rate, "parts": [], "bytes": 0}
                 return {"stream": token}
         if method == "analysis.append":
+            self._check_ready()
             with self.lock:
                 active = self.stream
                 if active is None or params.get("stream") != active["token"]:
-                    raise ValueError("Unknown analysis stream.")
+                    raise Refused("unknown_stream", "Unknown analysis stream.")
                 encoded = params.get("pcm_i16_le", "")
                 if not isinstance(encoded, str) or len(encoded) > 2 * 1024 * 1024:
-                    raise ValueError("Audio chunk is too large.")
+                    raise Refused("audio", "Audio chunk is too large.")
                 chunk = base64.b64decode(encoded, validate=True)
                 active["bytes"] += len(chunk)
                 if len(chunk) % 2 or active["bytes"] > active["rate"] * 2 * 65:
                     self.stream = None
-                    raise ValueError("Audio exceeds the analysis contract.")
+                    raise Refused("audio", "Audio exceeds the analysis contract.")
                 active["parts"].append(chunk)
                 return {"received": active["bytes"]}
         if method == "analysis.abort":
@@ -215,10 +282,11 @@ class Service:
                     self.stream = None
             return {"aborted": True}
         if method == "analysis.finish":
+            self._check_ready()
             with self.lock:
                 active = self.stream
                 if active is None or params.get("stream") != active["token"]:
-                    raise ValueError("Unknown analysis stream.")
+                    raise Refused("unknown_stream", "Unknown analysis stream.")
                 self.stream = None
             return self.store.analyze(b"".join(active["parts"]), active["rate"])
         raise ValueError("Unknown method.")

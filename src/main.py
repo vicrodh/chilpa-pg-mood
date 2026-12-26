@@ -4,6 +4,7 @@ import json
 import sys
 import threading
 
+from chilpa_mood.models import Refused
 from chilpa_mood.service import Service
 
 
@@ -11,15 +12,22 @@ service = Service()
 output_lock = threading.Lock()
 
 
-def respond(request):
+def answer(service, request):
     identity = request.get("id")
     try:
         if request.get("jsonrpc") != "2.0" or not isinstance(request.get("method"), str):
             raise ValueError("Invalid JSON-RPC request.")
-        answer = service.dispatch(request["method"], request.get("params") or {})
-        reply = {"jsonrpc": "2.0", "id": identity, "result": answer}
+        result = service.dispatch(request["method"], request.get("params") or {})
+        return {"jsonrpc": "2.0", "id": identity, "result": result}
     except Exception as error:
-        reply = {"jsonrpc": "2.0", "id": identity, "error": {"code": -32603, "message": str(error)}}
+        said = {"code": -32603, "message": str(error)}
+        if isinstance(error, Refused):
+            said["data"] = {"reason": error.reason}
+        return {"jsonrpc": "2.0", "id": identity, "error": said}
+
+
+def respond(request):
+    reply = answer(service, request)
     with output_lock:
         sys.stdout.write(json.dumps(reply, ensure_ascii=False, separators=(",", ":")) + "\n")
         sys.stdout.flush()
