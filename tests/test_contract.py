@@ -446,6 +446,9 @@ class EnableTests(unittest.TestCase):
         with self.assertRaises(Refused) as refused:
             self.service.dispatch("analysis.begin", {"sample_rate_hz": 16000})
         self.assertEqual(refused.exception.reason, "downloading")
+        # Windows does not remove a folder whose file is still being written.
+        self.server.hold.set()
+        self.until(lambda status: status["ready"])
 
     def test_a_cut_or_altered_download_is_never_ready_and_enabling_again_goes_on(self):
         for broken in (self.server.cut, self.server.wrong):
