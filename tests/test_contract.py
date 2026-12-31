@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from unittest.mock import patch
 
@@ -213,6 +214,19 @@ class FolderTests(unittest.TestCase):
 
 
 class InferenceTests(unittest.TestCase):
+    def test_a_minute_at_any_rate_is_resampled_quickly_and_cleanly(self):
+        for rate in (8000, 44100, 48000, 96000, 192000):
+            time_axis = np.arange(rate * 60) / rate
+            audio = (0.5 * np.sin(2 * np.pi * 1000 * time_axis)).astype(np.float32)
+            if rate > 20000:
+                audio += (0.4 * np.sin(2 * np.pi * 9500 * time_axis)).astype(np.float32)
+            started = time.perf_counter()
+            out = models.to_16k(audio, rate)
+            self.assertLess(time.perf_counter() - started, 1.0, rate)
+            self.assertEqual((out.dtype, len(out)), (np.float32, 960000))
+            wanted = 0.5 * np.sin(2 * np.pi * 1000 * np.arange(960000) / 16000)
+            self.assertLess(np.abs(out[8000:-8000] - wanted[8000:-8000]).max(), 1e-3, rate)
+
     def test_mel_frontend_matches_reference_frames(self):
         signal = np.random.default_rng(7).normal(0, 0.1, 16000).astype(np.float32)
         patches = models.mel_patches(signal)
